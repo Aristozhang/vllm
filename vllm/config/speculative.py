@@ -6,6 +6,7 @@ import functools
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import field
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
@@ -449,6 +450,36 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 
 
 @config
+class DynamicSpeculativeDecodingConfig:
+    """Tuning knobs for adaptive Dynamic SD candidate selection."""
+
+    ema_alpha: float = Field(default=0.2, gt=0.0, le=1.0)
+    """Smoothing factor for the accepted-draft EMA."""
+
+    update_interval: int = Field(default=5, ge=1)
+    """Number of observed batches between K decisions."""
+
+    warmup_batches: int = Field(default=10, ge=0)
+    """Observed batches before the controller may change K."""
+
+    down_hysteresis: float = -0.25
+    """Margin added to the lower candidate when deciding to drop K."""
+
+    up_hysteresis: float = 0.0
+    """Margin added to the current candidate when deciding to raise K."""
+
+    ceiling_coeff: float = Field(default=0.0, ge=0.0)
+    """Optional cap as a multiple of the EMA. 0 disables the cap."""
+
+    accept_len_offset: float = Field(default=1.0, ge=0.0)
+    """Accepted tokens added per request before the EMA update.
+
+    vLLM reports acceptance length including the target's bonus token, so the
+    default includes it. Set to 0 for SGLang's drafts-only observation.
+    """
+
+
+@config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
 
@@ -581,11 +612,20 @@ class SpeculativeConfig:
     """The parallel configuration for the target model."""
 
     # dynamic speculative decoding control
-    num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
+    num_speculative_tokens_per_batch_size: (
+        list[tuple[int, int, int | list[int]]] | None
+    ) = None
     """Batch-size schedule used to dynamically choose speculative-token count.
 
-    Each entry is `(range_start, range_end, num_speculative_tokens)` with an
-    inclusive batch-size range.
+    Each entry is `(range_start, range_end, candidates)` with an inclusive
+    batch-size range. `candidates` is either one fixed count or a strictly
+    ascending list of counts for adaptive selection within that range.
+    """
+
+    dynamic_speculative_decoding: DynamicSpeculativeDecodingConfig | None = None
+    """Optional tuning for adaptive candidate lists in the batch-size schedule.
+
+    If unset, the controller defaults are used.
     """
 
     # params generated in the post-init stage
@@ -794,6 +834,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "dynamic_speculative_decoding",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -2253,7 +2294,53 @@ class SpeculativeConfig:
         return f"SpeculativeConfig({method=}, {model=}, {num_spec_tokens=})"
 
 
-DynamicSDSchedule = list[tuple[int, int, int]]
+DynamicSDCandidates = tuple[int, ...]
+DynamicSDSchedule = list[tuple[int, int, int | DynamicSDCandidates]]
+
+
+def _normalize_candidates(value: object, entry: object) -> int | DynamicSDCandidates:
+    if isinstance(value, bool):
+        raise ValueError(
+            "num_speculative_tokens_per_batch_size values must be integers "
+            f"or non-empty lists of integers; got {entry!r}."
+        )
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(
+                "num_speculative_tokens_per_batch_size values must be >= 0."
+            )
+        return value
+    if isinstance(value, list | tuple):
+        if not value:
+            raise ValueError(
+                "An adaptive candidate list in "
+                "num_speculative_tokens_per_batch_size must not be empty."
+            )
+        if any(isinstance(k, bool) or not isinstance(k, int) for k in value):
+            raise ValueError(
+                "Adaptive candidate lists in "
+                "num_speculative_tokens_per_batch_size must contain integers; "
+                f"got {value!r}."
+            )
+        if any(k < 0 for k in value):
+            raise ValueError(
+                "num_speculative_tokens_per_batch_size values must be >= 0."
+            )
+        candidates = tuple(value)
+        if any(a >= b for a, b in pairwise(candidates)):
+            raise ValueError(
+                "Adaptive candidate lists must be strictly ascending; "
+                f"got {list(candidates)!r}."
+            )
+        return candidates
+    raise ValueError(
+        "num_speculative_tokens_per_batch_size values must be integers "
+        f"or non-empty lists of integers; got {entry!r}."
+    )
+
+
+def _entry_candidates(value: int | DynamicSDCandidates) -> DynamicSDCandidates:
+    return (value,) if isinstance(value, int) else value
 
 
 def validate_and_normalize_dynamic_sd_schedule(
@@ -2261,9 +2348,12 @@ def validate_and_normalize_dynamic_sd_schedule(
 ) -> DynamicSDSchedule:
     """Validate and normalize a Dynamic SD batch-size schedule.
 
-    The schedule is expressed as a list of inclusive ranges:
+    The schedule is a list of inclusive ranges:
 
     `[(range_start, range_end, num_speculative_tokens), ...]`
+
+    The third item is either a fixed speculative-token count or, for adaptive
+    decoding, a strictly ascending list of candidate counts.
     """
     if num_speculative_tokens_per_batch_size is None:
         raise ValueError(
@@ -2286,11 +2376,8 @@ def validate_and_normalize_dynamic_sd_schedule(
                 "3-item sequence: (range_start, range_end, num_speculative_tokens)."
             )
 
-        range_start, range_end, num_speculative_tokens = (
-            int(entry[0]),
-            int(entry[1]),
-            int(entry[2]),
-        )
+        range_start, range_end = int(entry[0]), int(entry[1])
+        candidates = _normalize_candidates(entry[2], entry)
 
         if range_start <= 0 or range_end <= 0:
             raise ValueError(
@@ -2299,14 +2386,10 @@ def validate_and_normalize_dynamic_sd_schedule(
         if range_start > range_end:
             raise ValueError(
                 "Batch-size range start must be <= end for "
-                f"({range_start}, {range_end}, {num_speculative_tokens})."
-            )
-        if num_speculative_tokens < 0:
-            raise ValueError(
-                "num_speculative_tokens_per_batch_size values must be >= 0."
+                f"({range_start}, {range_end}, {candidates!r})."
             )
 
-        parsed_schedule.append((range_start, range_end, num_speculative_tokens))
+        parsed_schedule.append((range_start, range_end, candidates))
 
     parsed_schedule.sort(key=lambda entry: entry[0])
 
@@ -2326,17 +2409,22 @@ def validate_and_normalize_dynamic_sd_schedule(
     return parsed_schedule
 
 
-def build_dynamic_sd_schedule_lookup(
+def _clamp_dynamic_sd_candidates(
+    candidates: DynamicSDCandidates, vllm_num_speculative_tokens: int
+) -> DynamicSDCandidates:
+    clamped = {min(vllm_num_speculative_tokens, k) for k in candidates}
+    return tuple(sorted(clamped))
+
+
+def build_dynamic_sd_candidate_lookup(
     num_speculative_tokens_per_batch_size: object,
     vllm_max_batch_size: int,
     vllm_num_speculative_tokens: int,
-) -> list[int]:
-    """Expand the configured schedule into a dense batch_size -> K lookup.
+) -> list[DynamicSDCandidates]:
+    """Expand the configured schedule into a dense batch-size -> candidates table.
 
-    "dense_schedule" means a 1-indexed lookup table where index `batch_size`
-    stores the exact K to use for that runtime batch size. This lets the
-    scheduler do a simple array lookup instead of searching the configured
-    ranges on every scheduling step.
+    Index 0 is intentionally unused so that a runtime batch size can be looked
+    up directly as ``lookup[batch_size]``.
     """
     if vllm_max_batch_size <= 0:
         raise ValueError("vllm_max_batch_size must be > 0.")
@@ -2347,49 +2435,64 @@ def build_dynamic_sd_schedule_lookup(
         num_speculative_tokens_per_batch_size
     )
 
-    # Index 0 is intentionally unused so that valid runtime batch sizes can be
-    # looked up directly as dense_schedule[batch_size].
-    dense_schedule = [0] * (vllm_max_batch_size + 1)
+    dense_schedule: list[DynamicSDCandidates] = [()] * (vllm_max_batch_size + 1)
     next_batch_size = 1
-    last_num_speculative_tokens: int | None = None
+    last_candidates: DynamicSDCandidates | None = None
 
-    for range_start, range_end, num_speculative_tokens in parsed_schedule:
-        if range_start > next_batch_size and last_num_speculative_tokens is not None:
-            # Fill any gap before the next configured range by carrying forward
-            # the previous K. For example, [(1, 16, 3), (32, 128, 2)] should map
-            # batch sizes 17-31 to K=3.
+    for range_start, range_end, value in parsed_schedule:
+        candidates = _clamp_dynamic_sd_candidates(
+            _entry_candidates(value), vllm_num_speculative_tokens
+        )
+
+        if range_start > next_batch_size and last_candidates is not None:
+            # Carry the previous range through a configured gap.
             for batch_size in range(
-                next_batch_size, min(range_start, vllm_max_batch_size + 1)
+                next_batch_size,
+                min(range_start, vllm_max_batch_size + 1),
             ):
-                dense_schedule[batch_size] = min(
-                    vllm_num_speculative_tokens, last_num_speculative_tokens
-                )
+                dense_schedule[batch_size] = last_candidates
 
-        # Fill the current configured inclusive range with its K value.
         for batch_size in range(
-            max(range_start, next_batch_size), min(range_end, vllm_max_batch_size) + 1
+            max(range_start, next_batch_size),
+            min(range_end, vllm_max_batch_size) + 1,
         ):
-            dense_schedule[batch_size] = min(
-                vllm_num_speculative_tokens, num_speculative_tokens
-            )
+            dense_schedule[batch_size] = candidates
 
         next_batch_size = max(next_batch_size, range_end + 1)
-        last_num_speculative_tokens = num_speculative_tokens
+        last_candidates = candidates
 
         if next_batch_size > vllm_max_batch_size:
             break
 
-    if last_num_speculative_tokens is None:
+    if last_candidates is None:
         raise ValueError(
             "num_speculative_tokens_per_batch_size must contain at least "
             "one valid batch-size range."
         )
 
-    # Fill the tail after the final configured range by carrying forward the
-    # last K through vllm_max_batch_size.
+    # Carry the final range through the rest of the runtime batch sizes.
     for batch_size in range(next_batch_size, vllm_max_batch_size + 1):
-        dense_schedule[batch_size] = min(
-            vllm_num_speculative_tokens, last_num_speculative_tokens
-        )
+        dense_schedule[batch_size] = last_candidates
 
     return dense_schedule
+
+
+def build_dynamic_sd_schedule_lookup(
+    num_speculative_tokens_per_batch_size: object,
+    vllm_max_batch_size: int,
+    vllm_num_speculative_tokens: int,
+) -> list[int]:
+    """Expand the schedule into a dense batch-size -> highest-K lookup.
+
+    Kept for callers that only need a representative K. Adaptive schedules
+    must use :func:`build_dynamic_sd_candidate_lookup` so every candidate is
+    visible to the scheduler and CUDA-graph capture.
+    """
+    return [
+        max(candidates) if candidates else 0
+        for candidates in build_dynamic_sd_candidate_lookup(
+            num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size,
+            vllm_num_speculative_tokens,
+        )
+    ]

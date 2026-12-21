@@ -32,6 +32,43 @@ implies that:
 * K=1 will be used when the concurrency is in range [65, 128]
 * K=0 will be used when the concurrency is in range [129, 512], i.e., no draft tokens will be produced.
 
+### Adaptive candidates
+
+A range may instead provide a strictly ascending list of candidates. The
+scheduler then chooses one candidate from the current accepted-draft EMA:
+
+```bash
+--speculative-config '{
+    "method": "eagle3",
+    "model": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
+    "num_speculative_tokens": 7,
+    "num_speculative_tokens_per_batch_size": [
+      [1, 64, [3, 7]],
+      [65, 128, [3]],
+      [129, 512, [0]]
+    ],
+    "dynamic_speculative_decoding": {}
+  }'
+```
+
+The controller keeps one acceptance-length EMA per adaptive range. It starts
+at `num_speculative_tokens` when that value is a candidate, otherwise at the
+middle candidate. After `warmup_batches` observed batches it re-evaluates K
+every `update_interval` batches. `dynamic_speculative_decoding` accepts:
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `ema_alpha` | `0.2` | Accepted-draft EMA smoothing factor. |
+| `update_interval` | `5` | Observed batches between K decisions. |
+| `warmup_batches` | `10` | Batches observed before the first decision. |
+| `down_hysteresis` | `-0.25` | Margin added to the lower candidate when dropping. |
+| `up_hysteresis` | `0.0` | Margin added to the current candidate when rising. |
+| `ceiling_coeff` | `0.0` | Optional EMA-relative K cap; 0 disables it. |
+| `accept_len_offset` | `1.0` | Accepted tokens added per request; 1 includes the target bonus token. |
+
+Fixed integer entries and adaptive lists can be mixed in one schedule. A
+singleton list is equivalent to a fixed integer.
+
 ## Online Examples
 
 ### Dynamic SD Eagle Drafter

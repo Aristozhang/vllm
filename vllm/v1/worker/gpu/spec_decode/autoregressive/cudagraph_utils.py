@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.speculative import build_dynamic_sd_schedule_lookup
+from vllm.config.speculative import build_dynamic_sd_candidate_lookup
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (
@@ -61,7 +61,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
-            dense_schedule = build_dynamic_sd_schedule_lookup(
+            dense_schedule = build_dynamic_sd_candidate_lookup(
                 speculative_config.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.max_num_reqs,
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
@@ -71,10 +71,13 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             reachable = {
                 (desc, k)
                 for table in self._decode_descs.values()
-                for desc, k in zip(table, dense_schedule)
+                for desc, candidates in zip(table, dense_schedule)
+                for k in candidates
                 if k > 1
             }
-            widths = sorted(set(dense_schedule), reverse=True)
+            widths = sorted(
+                {k for candidates in dense_schedule for k in candidates}, reverse=True
+            )
             self._capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)

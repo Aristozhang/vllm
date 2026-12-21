@@ -65,7 +65,7 @@ from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
-from .speculative import SpeculativeConfig, build_dynamic_sd_schedule_lookup
+from .speculative import SpeculativeConfig, build_dynamic_sd_candidate_lookup
 from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
@@ -856,17 +856,20 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
-        dense_schedule = build_dynamic_sd_schedule_lookup(
+        dense_schedule = build_dynamic_sd_candidate_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,
             vllm_max_batch_size=max_num_seqs,
             vllm_num_speculative_tokens=self.num_speculative_tokens,
         )
         # By ascending batch size, so each query length keeps its widest batch.
-        return {
-            k + num_new_sampled_tokens: batch_size
-            for batch_size, k in enumerate(dense_schedule)
-            if batch_size > 0
-        }
+        query_lens: dict[int, int] = {}
+        for batch_size, candidates in enumerate(dense_schedule):
+            if batch_size == 0:
+                continue
+            for k in candidates:
+                query_len = k + num_new_sampled_tokens
+                query_lens[query_len] = max(query_lens.get(query_len, 0), batch_size)
+        return query_lens
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
         """Request counts of the FULL graphs of one-token draft decodes (see

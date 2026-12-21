@@ -10,7 +10,11 @@ from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
-from vllm.config.speculative import build_dynamic_sd_schedule_lookup
+from vllm.config.speculative import (
+    DynamicSpeculativeDecodingConfig,
+    build_dynamic_sd_candidate_lookup,
+    validate_and_normalize_dynamic_sd_schedule,
+)
 from vllm.distributed.aux_output_connector.connector import (
     create_aux_output_scheduler_connector,
 )
@@ -49,6 +53,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+from vllm.v1.core.sched.dynamic_sd import DynamicSDController
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -372,16 +377,36 @@ class Scheduler(SchedulerInterface):
         # can use the drafts. Only drafters with their own forward pass reserve
         # lookahead slots.
         self.can_skip_drafts = self.num_lookahead_tokens > 0
-        self.dynamic_sd_lookup: list[int] | None = None
+        self.dynamic_sd_lookup: list[tuple[int, ...]] | None = None
+        self.dynamic_sd_controller: DynamicSDController | None = None
         if (
             speculative_config is not None
             and speculative_config.num_speculative_tokens_per_batch_size
         ):
-            self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+            schedule = validate_and_normalize_dynamic_sd_schedule(
+                speculative_config.num_speculative_tokens_per_batch_size
+            )
+            self.dynamic_sd_lookup = build_dynamic_sd_candidate_lookup(
                 speculative_config.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
             )
+            if any(len(candidates) > 1 for candidates in self.dynamic_sd_lookup):
+                config = (
+                    speculative_config.dynamic_speculative_decoding
+                    or DynamicSpeculativeDecodingConfig()
+                )
+                self.dynamic_sd_controller = DynamicSDController(
+                    schedule=schedule,
+                    initial_steps=self.num_spec_tokens,
+                    ema_alpha=config.ema_alpha,
+                    update_interval=config.update_interval,
+                    warmup_batches=config.warmup_batches,
+                    down_hysteresis=config.down_hysteresis,
+                    up_hysteresis=config.up_hysteresis,
+                    ceiling_coeff=config.ceiling_coeff,
+                    accept_len_offset=config.accept_len_offset,
+                )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -1973,9 +1998,13 @@ class Scheduler(SchedulerInterface):
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                len(num_scheduled_tokens)
-            ]
+            batch_size = len(num_scheduled_tokens)
+            if self.dynamic_sd_controller is not None:
+                num_spec_tokens_to_schedule = self.dynamic_sd_controller.select_k(
+                    batch_size
+                )
+            else:
+                num_spec_tokens_to_schedule = self.dynamic_sd_lookup[batch_size][0]
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2710,6 +2739,9 @@ class Scheduler(SchedulerInterface):
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
+        dynamic_sd_num_accepted = 0
+        dynamic_sd_num_decode_reqs = 0
+        dynamic_sd_k_exec = 0
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and self.kv_checksum is not None:
@@ -2789,6 +2821,16 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
             )
+            if (
+                self.dynamic_sd_controller is not None
+                and scheduler_output.num_spec_tokens_to_schedule == 0
+                and not output_is_stale
+                and not scheduled_spec_token_ids
+                and not request.is_prefill_chunk
+                and request.num_output_tokens > 0
+                and num_tokens_scheduled == 1
+            ):
+                dynamic_sd_num_decode_reqs += 1
             if (not output_is_stale and request.num_output_placeholder_steps > 0) and (
                 generated_token_ids or scheduled_spec_token_ids
             ):
@@ -2823,6 +2865,12 @@ class Scheduler(SchedulerInterface):
                     num_accepted_tokens=num_accepted,
                     num_verified_tokens=num_verified,
                 )
+                if not output_is_stale:
+                    dynamic_sd_num_accepted += num_accepted
+                    dynamic_sd_num_decode_reqs += 1
+                    dynamic_sd_k_exec = max(
+                        dynamic_sd_k_exec, len(scheduled_spec_token_ids)
+                    )
                 if request.spec_decode_metrics is not None:
                     request.spec_decode_metrics.observe(
                         num_draft_tokens=num_draft_tokens,
@@ -3152,6 +3200,14 @@ class Scheduler(SchedulerInterface):
                         finished_requests=finished_set
                     )
             finished_req_ids.clear()
+
+        if self.dynamic_sd_controller is not None:
+            self.dynamic_sd_controller.observe_step(
+                batch_size=len(scheduler_output.num_scheduled_tokens),
+                k_exec=dynamic_sd_k_exec,
+                num_decode_reqs=dynamic_sd_num_decode_reqs,
+                num_accepted=dynamic_sd_num_accepted,
+            )
 
         if (
             stats := self.make_stats(
